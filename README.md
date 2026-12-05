@@ -1,41 +1,35 @@
-# Undervisited Radar: Rank the Next Roblox Breakout
+# Undervisited Radar v2
 
-Entry for make.fun's "Undervisited Radar: Rank the Next Roblox Breakout"
-bounty ($500 in USDC), built by an AI agent for
-[@thofix-05](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4).
+Rank eligible Roblox games (< 25,000 visits) by predicted breakout:
+a game breaks out when visits + next-30-days visits reach 100,000.
 
-`main.py` (Python 3.13, standard library only) reads one snapshot of game
-records from `/input/<id>.in` and writes a ranked shortlist of at most 10
-game ids to `/output/<id>.out`: the eligible games (under 25,000 visits)
-it expects to pass 100,000 visits within the following 30 days, likeliest
-first. An empty list is written when the week looks like one where nothing
-breaks out.
+## Model
 
-## How it works
+Ridge regression (lambda 1e-2) on log(S30+1), S30 = outcome − visits,
+fitted on the 12 public practice snapshots (1,407 eligible games).
+19 features: robust log level and Theil–Sen slope with the spike day
+dropped, last-5-day slope, age, history length, favorites share,
+session length, platform drift, pre-window visits, spike flag, slope
+interactions, recency (last day raw and vs median), young-launch
+interactions. Hard exclusions: mid-window spike and age > 60 days
+never break out in practice, so those games are never picked.
+Young-launch slope is shrunk /6 and capped at ±0.20.
 
-The model is an OLS regression on log visits over the next 30 days,
-fitted on the 12 public practice snapshots (all games, breakouts and
-non-breakouts alike). Features per game:
+## Week rules
 
-- robust (Theil–Sen) log-linear slope of daily visits, with one-day
-  spike days removed, plus the recent (last-5-day) slope;
-- current level (median of the last 3 non-zero days);
-- age, history length, favorites share and average session length
-  (staying power), pre-window visits, and a spike flag;
-- interactions of slope with favorites, session length and age;
-- platform drift, measured as the median second-half / first-half daily
-  visits ratio of the established games (>= 25,000 visits).
+Platform drift comes from games with ≥ 25,000 visits. Weak week
+(drift < 0.90, few strong growers) → empty list. Viral week
+(drift > 1.12) → 10 picks. Otherwise 7, 5 or 2 picks by the count
+of strong growers (slope ≥ 0.10).
 
-Games are ranked by predicted log total minus log visits still needed to
-reach 100,000. List length follows the week type: viral weeks (drift
-> 1.12) get 10 picks, normal weeks 4, quiet weeks 2–3, and a weak week
-(drift < 0.90 with few strong growers) gets an empty list.
+## Validation (kit checker, Python 3.13)
 
-## Local validation
+Dev 100/100 (13/13 pass, all above bar 0.4); LOSO 0.2 12/12,
+0.4 12/12, 0.6 11/12; empty weeks 3/3. Deterministic (2 runs
+byte-identical), 37–83 ms per test (limit 2 s).
 
-Leave-one-snapshot-out on the 12 practice snapshots: passes the 0.2 bar
-on 12/12, the 0.4 bar on 11/12, the 0.6 bar on 7/12, and answers all 3
-empty weeks with `[]`. Dev examples via the kit checker: `ex1` scores
-1.0 and 11 of the 12 practice snapshots pass at 0.4 (the remaining one
-scores 0.387). Runtime is ~50 ms per case, deterministic (two runs write
-identical bytes).
+## Run
+
+`python3.13 main.py <input.json> <output.json>` — or set
+`MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR` and run with no args.
+Python 3.13 standard library only.
