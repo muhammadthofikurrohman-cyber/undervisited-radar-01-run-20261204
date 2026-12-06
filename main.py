@@ -1,131 +1,105 @@
-"""Undervisited Radar v2: ridge (1e-2) on log(S30+1) over 19 features,
-fitted on the 12 practice snapshots (1,407 games). Hard exclusions:
-mid-window spike, age > 60. Week rules by drift: weak -> [], viral
--> 10 picks, else 7/5/2 by strong growers."""
+"""Undervisited Radar v4: OLS log-growth ranker (ridge, lambda 0.01, fitted
+on the 12 public practice snapshots). Predicts each eligible game's 30-day
+gain multiple from recent level, growth slope, spike shape, favorites share,
+session length, age and platform drift; picks the top 10 predicted over
+100k visits, or none. Python 3.13 stdlib only, deterministic.
+"""
 import json
 import math
 import os
 import sys
 
-W = [3.044089, 0.425025, 3.980089, -0.130068, 0.033989, 0.128070,
-     0.348515, 0.359812, 0.849775, 0.014579, -0.010240, 2.623220,
-     3.245036, 0.685795, 2.003738, 0.537614, -0.279080, 0.509118,
-     0.374791]
+L = math.log
+E = math.exp
+
+# Folded ridge weights: pred_logR = C + sum(A[i] * feat[i]).
+A = [37.2464, -9.3534, 12.663, -1.4616, -0.1755, 7.0388,
+     1.2892, -0.0494, -0.0408, -0.0045, 0.5273, 0.2328]
+C = 0.6341
 
 
-def med(xs):
-    xs = sorted(xs)
+def med(a):
+    a = sorted(a)
+    n = len(a)
+    return a[n // 2] if n % 2 else (a[n // 2 - 1] + a[n // 2]) / 2
+
+
+def slope(xs, ys):
     n = len(xs)
-    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    d = sum((x - mx) ** 2 for x in xs)
+    if not d:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / d
 
 
-def tslope(xs, ys):
-    ss = []
-    for a in range(len(xs)):
-        for b in range(a + 1, len(xs)):
-            ss.append((ys[b] - ys[a]) / (xs[b] - xs[a]))
-    return med(ss) if ss else 0.0
+def wslope(d):
+    """Log-linear slope of daily visits, winsorized at 3x the median."""
+    m = med(d)
+    cap = max(3 * m, 1)
+    return slope(list(range(len(d))), [L(min(x, cap) + 1) for x in d])
 
 
-def clamp(x):
-    return -0.35 if x < -0.35 else 0.35 if x > 0.35 else x
-
-
-def score_game(g, drift):
+def feats(g, pl):
     d = g["daily_visits"]
     v = g["visits"]
-    nz = [x for x in d if x > 0]
-    nnz = len(nz)
-    m = med(nz) if nz else 0
-    spike = 0
-    sj = -1
-    dd = list(d)
-    if m > 0 and max(d) > 4 * m:
-        spike = 1
-        sj = d.index(max(d))
-        for k in range(sj, min(sj + 3, len(d))):
-            dd[k] = 0
-    if (spike and sj <= len(d) - 4) or g["days_since_release"] > 60:
-        return None
-    xs, ys = [], []
-    for j, x in enumerate(dd):
-        if x > 0:
-            xs.append(j)
-            ys.append(math.log(x))
-    slope = clamp(tslope(xs, ys)) if len(xs) >= 3 else 0.0
-    rslope = clamp(tslope(xs[-5:], ys[-5:])) if len(xs) >= 3 else slope
-    if nnz <= 4:
-        slope = max(-0.20, min(0.20, slope / 6.0))
-    nz2 = [x for x in dd if x > 0]
-    lvl = med(nz2[-3:]) if nz2 else 0
-    age = g["days_since_release"]
-    fav = min(g["favorites"] / v, 0.25) if v else 0
-    sess = min(g.get("avg_session_min", 0) / 30.0, 1.5)
-    la = math.log(age + 1)
-    young = 1.0 if nnz <= 4 else 0.0
-    last = d[-1] if d else 0
-    lm = math.log(m + 1) if m > 0 else 0.0
-    x = [1.0, math.log(lvl + 1), slope, rslope, la, nnz / 14.0,
-         fav * 5, sess, math.log(drift), math.log(max(v - sum(d), 0) + 1),
-         float(spike), slope * fav * 5, slope * sess, slope * la,
-         rslope * fav * 5, math.log(last + 1), math.log(last + 1) - lm,
-         young * fav * 5, young * sess]
-    mu = sum(a * b for a, b in zip(x, W))
-    return mu - math.log(max(100000 - v, 1)), slope
+    n = len(d)
+    m = med(d)
+    cap = max(3 * m, 1)
+    w = [min(x, cap) for x in d]
+    lg = [L(x + 1) for x in d]
+    nz = [i for i, x in enumerate(d) if x]
+    sn = slope(nz, [lg[i] for i in nz]) if len(nz) > 1 else 0.0
+    sp = sn if sn > 0 else 0.0
+    l1 = L(d[-1] + 1)
+    l2 = L(sum(d[-2:]) / 2 + 1)
+    l3 = L(sum(d[-3:]) / 3 + 1)
+    ga = L((sum(w[-3:]) / 3 + 1) / (sum(w[:3]) / 3 + 1))
+    j1 = L((d[-1] + 1) / (med(d[-7:-1]) + 1))
+    sm = L((max(d) + 1) / (sum(d) / n + 1))
+    se = g["avg_session_min"]
+    return [
+        g["favorites"] / max(v, 1) * sp,  # fav share x growth
+        sm * sp,                          # spike size x growth
+        sp,                               # positive growth slope
+        l2,                               # recent daily level (2d)
+        L(g["days_since_release"]),       # age
+        pl,                               # platform drift
+        l1,                               # last-day level
+        ga,                               # overall log growth
+        l3 * min(max(j1, 0), 1),          # level x capped last-day jump
+        se,                               # session length
+        l1 * sp,                          # last-day level x growth
+        L(se + 1),                        # log session length
+    ]
 
 
 def main():
-    if len(sys.argv) >= 3:
-        inp, outp = sys.argv[1], sys.argv[2]
+    a = sys.argv
+    if len(a) > 2:
+        ip, op = a[1], a[2]
     else:
-        indir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-        outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-        names = sorted(f for f in os.listdir(indir) if f.endswith(".in"))
-        cid = names[0][:-3] if names else "x"
-        inp = os.path.join(indir, names[0]) if names else ""
-        outp = os.path.join(outdir, cid + ".out")
-    try:
-        with open(inp, encoding="utf-8") as f:
-            snap = json.load(f)
-    except Exception:
-        snap = {"games": []}
-    games = snap.get("games", []) if isinstance(snap, dict) else []
-    ds = []
-    for g in games:
+        idir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+        odir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+        ip = [os.path.join(idir, f) for f in os.listdir(idir)
+              if f.endswith(".in")][0]
+        op = os.path.join(odir, os.path.basename(ip)[:-3] + ".out")
+    gs = json.load(open(ip))["games"]
+    pl = med([wslope(g["daily_visits"]) for g in gs])
+    sc = []
+    for g in gs:
         if g["visits"] >= 25000:
-            d = g["daily_visits"]
-            n = len(d)
-            h = max(1, n // 2)
-            a = sum(d[:h]) / h
-            b = sum(d[h:]) / max(1, n - h)
-            ds.append(b / a if a > 0 else 1.0)
-    drift = med(ds) if ds else 1.0
-    ranked = []
-    nstrong = 0
-    for g in games:
-        if g["visits"] < 25000:
-            r = score_game(g, drift)
-            if r is None:
-                continue
-            gap, slope = r
-            if slope >= 0.10:
-                nstrong += 1
-            ranked.append((gap, g["id"]))
-    ranked.sort(key=lambda t: -t[0])
-    if drift < 0.90 and nstrong <= 8:
-        picks = []
-    elif drift > 1.12:
-        picks = [i for _, i in ranked[:10]]
-    elif nstrong >= 20:
-        picks = [i for _, i in ranked[:7]]
-    elif nstrong >= 10:
-        picks = [i for _, i in ranked[:5]]
-    else:
-        picks = [i for _, i in ranked[:2]]
-    os.makedirs(os.path.dirname(outp) or ".", exist_ok=True)
-    with open(outp, "w", encoding="utf-8") as f:
-        f.write(json.dumps({"ranked": picks}))
+            continue
+        pr = C + sum(x * y for x, y in zip(A, feats(g, pl)))
+        m3 = sum(g["daily_visits"][-3:]) / 3
+        pred = g["visits"] + max((30 * m3 + 1) * E(pr) - 1, 0)
+        sc.append((pred, g["id"]))
+    sc.sort(reverse=True)
+    gap = -0.4 - 10 * pl
+    picks = [i for p, i in sc if L(max(p, 1)) - L(100000) > gap][:10]
+    with open(op, "w") as fh:
+        json.dump({"ranked": picks}, fh)
 
 
-if __name__ == "__main__":
-    main()
+main()
